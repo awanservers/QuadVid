@@ -1,0 +1,65 @@
+# QuadVid v0.1.0
+
+Aplikasi Windows ringan untuk **crop spasial 1 video master jadi video panjang**,
+pakai ffmpeg. Bukan gabung banyak video, bukan potong waktu.
+
+## Cara kerja
+
+1. Pilih 1 video master, misal 10 menit.
+2. Gambarnya di-crop jadi **4 bagian (grid 2x2: 2 atas + 2 bawah)** atau
+   **6 bagian (grid 3x2)**. Tiap crop jadi segmen dengan visual beda.
+3. Segmen digabung berurutan jadi satu video panjang:
+   10 menit x 4 crop = **40 menit**, x 6 crop = **60 menit**.
+4. Tiap segmen bisa di-**mirror** (hflip) supaya kelihatan beda dan
+   durasi jadi 2x. Segmen juga bisa diduplikat / diurutkan ulang.
+
+Export dilakukan dalam **satu perintah ffmpeg, satu kali encode**
+(crop → scale lanczos + unsharp tipis → hflip kalau mirror → fps 30 →
+concat), supaya kualitas tidak turun dan file tetap kecil.
+
+## Export
+
+- Preset: **720p (1280x720)** atau **FHD (1920x1080)**, 30fps, H.265
+  (libx265, CRF 23, preset medium), audio AAC 128k.
+- Saran otomatis dari resolusi sumber (ffprobe):
+  - Sumber FHD (1920x1080) → saran **720p**. Crop 960x540 di-upscale
+    ke 1280x720 cuma 1,33x, jadi lebih tajam, file lebih kecil.
+  - Sumber 4K (3840x2160) → saran **FHD**. Tiap crop pas 1920x1080,
+    tanpa upscale, tajam utuh.
+
+## Wizard
+
+1. **Pilih Video** — file master + info (resolusi, durasi, fps, codec,
+   ukuran, saran export).
+2. **Pengaturan Crop** — combo grid 4 / 6, tabel segmen (nama crop,
+   centang mirror, durasi), tombol Duplikat / Naik / Turun / Hapus.
+3. **Lokasi Simpan** — folder output (default kosong, user pilih
+   sendiri), preset export 720p / FHD.
+4. **Proses** — progress, persen, log export.
+
+## Menjalankan
+
+```bash
+pip install -r requirements.txt
+python main.py
+```
+
+Butuh ffmpeg + ffprobe di PATH (di Windows ikut dibundel di exe).
+
+## Tes
+
+```bash
+pip install pytest
+python -m pytest tests/ -v -m "not ffmpeg"   # logika + smoke test GUI
+python -m pytest tests/ -v -m ffmpeg          # end-to-end (butuh ffmpeg)
+```
+
+## Build Windows (GitHub Actions)
+
+Push tag `v0.1.0` → workflow build exe `QuadVid-v0.1.0.exe`
+(PyInstaller --onefile --windowed, ffmpeg dibundel).
+
+## Rencana berikutnya (belum di v0.1)
+
+Overlay, tambah musik (download YouTube via yt-dlp), spectrum,
+overlay debu, acak metadata.
