@@ -168,10 +168,12 @@ class ModernDialog(QDialog):
         "info": ("i", "#22d3ee"),
     }
 
-    def __init__(self, parent, kind, title, message, secondary_text=None):
+    def __init__(self, parent, kind, title, message, secondary_text=None,
+                 primary_text="OK"):
         super().__init__(parent)
         self.secondary_text = secondary_text
         self.secondary_clicked = False
+        self.primary_text = primary_text
         symbol, color = self.KINDS.get(kind, self.KINDS["info"])
         self.setWindowFlags(Qt.FramelessWindowHint | Qt.Dialog)
         self.setAttribute(Qt.WA_TranslucentBackground)
@@ -218,7 +220,7 @@ class ModernDialog(QDialog):
             btn_secondary = QPushButton(secondary_text)
             btn_secondary.clicked.connect(self._on_secondary)
             btn_row.addWidget(btn_secondary, stretch=1)
-        btn_ok = QPushButton("OK")
+        btn_ok = QPushButton(primary_text)
         btn_ok.setObjectName("primary")
         btn_ok.setDefault(True)
         btn_ok.clicked.connect(self.accept)
@@ -231,8 +233,19 @@ class ModernDialog(QDialog):
         self.accept()
 
 
-def show_dialog(parent, kind, title, message, secondary_text=None):
-    dialog = ModernDialog(parent, kind, title, message, secondary_text)
+def show_dialog(parent, kind, title, message, secondary_text=None,
+                primary_text="OK"):
+    """Tampilkan ModernDialog. Return True kalau tombol secondary ditekan.
+
+    Pemakaian lama tidak berubah (primary default "OK"). Untuk dialog
+    konfirmasi tutup (v0.1.4), primary diisi aksi aman ("Tetap di
+    Aplikasi" / "Lanjutkan Export") dan secondary aksi tutup, jadi
+    True = user memilih menutup.
+    """
+    dialog = ModernDialog(
+        parent, kind, title, message, secondary_text,
+        primary_text=primary_text,
+    )
     dialog.exec()
     return dialog.secondary_clicked
 
@@ -950,22 +963,61 @@ class MainWindow(QMainWindow):
         if self.current_page < 3:
             self._go_to_page(self.current_page + 1)
 
-    def closeEvent(self, event):
-        """Tutup aplikasi dengan bersih (v0.1.3).
+    def _confirm_close(self, title, message, stay_text, close_text):
+        """Dialog konfirmasi tutup (v0.1.4). Return True = user memilih tutup.
 
-        Tanpa ini, menutup app saat export berjalan meninggalkan
-        ffmpeg.exe sebagai proses yatim yang terus meng-encode di
-        belakang (CPU 100%) dan cleanup folder temp PyInstaller
-        gagal ("failed to connect tmp directory"). Jadi: stop
-        spinner, matikan worker + ffmpeg-nya, tunggu sebentar,
-        baru terima close. Tanpa dialog konfirmasi.
+        Tombol utama (default, gradasi, ditekan kalau Enter) adalah aksi
+        AMAN — tetap di aplikasi / lanjutkan export. Tombol kedua adalah
+        aksi tutup. show_dialog mengembalikan True hanya kalau tombol
+        kedua (tutup) yang ditekan, jadi nilainya tidak terbalik.
         """
+        return self._show_dialog(
+            "warning", title, message,
+            secondary_text=close_text, primary_text=stay_text,
+        )
+
+    def closeEvent(self, event):
+        """Tutup aplikasi: tanya dulu, lalu tutup dengan bersih.
+
+        v0.1.4: kalau tombol close (X) tidak sengaja kepencet, aplikasi
+        tidak boleh langsung tertutup dan menghilangkan export /
+        pengaturan. Jadi ada dialog konfirmasi dulu:
+        - export sedang berjalan -> dialog peringatan (tutup akan
+          membatalkan export + mematikan ffmpeg);
+        - ada video dipilih tapi tidak export -> dialog ringan
+          (pengaturan crop yang belum diexport akan hilang);
+        - masih kosong (belum ada video) -> tutup langsung, tanpa dialog.
+        Kalau user memilih tetap di aplikasi: event.ignore() dan worker
+        TIDAK di-stop, export lanjut seperti biasa.
+        v0.1.3: setelah user mengiyakan tutup saat export berjalan,
+        stop spinner, matikan worker + ffmpeg-nya, tunggu sebentar,
+        baru terima close — supaya tidak ada ffmpeg.exe yatim yang
+        terus meng-encode di belakang (CPU 100%).
+        """
+        worker = getattr(self, "worker", None)
+        exporting = worker is not None and worker.isRunning()
+        if exporting:
+            if not self._confirm_close(
+                "Export sedang berjalan",
+                "Menutup aplikasi akan membatalkan export dan mematikan "
+                "ffmpeg. Yakin mau menutup?",
+                "Lanjutkan Export", "Tutup & Batalkan Export",
+            ):
+                event.ignore()
+                return
+        elif getattr(self, "input_path", None) is not None:
+            if not self._confirm_close(
+                "Tutup QuadVid?",
+                "Pengaturan crop yang belum diexport akan hilang.",
+                "Tetap di Aplikasi", "Tutup Aplikasi",
+            ):
+                event.ignore()
+                return
         try:
             self._spin_timer.stop()
         except Exception:
             pass
-        worker = getattr(self, "worker", None)
-        if worker is not None and worker.isRunning():
+        if exporting:
             worker.stop()
             worker.wait(5000)
         event.accept()
@@ -1027,8 +1079,12 @@ class MainWindow(QMainWindow):
             self.set_input_file(Path(urls[0].toLocalFile()))
 
     # ---------- helpers ----------
-    def _show_dialog(self, kind, title, message, secondary_text=None):
-        return show_dialog(self, kind, title, message, secondary_text)
+    def _show_dialog(self, kind, title, message, secondary_text=None,
+                     primary_text="OK"):
+        return show_dialog(
+            self, kind, title, message, secondary_text,
+            primary_text=primary_text,
+        )
 
     def _log(self, text: str):
         self.log.append(text)
