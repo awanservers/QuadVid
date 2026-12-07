@@ -75,6 +75,7 @@ QLabel#muted { color: #8b93a5; }
 QLabel#title { font-size: 18pt; font-weight: 700; color: #ffffff; }
 QLabel#subtitle { color: #8b93a5; font-size: 9pt; }
 QLabel#bigPercent { font-size: 32pt; font-weight: 700; color: #22d3ee; }
+QLabel#spinnerIcon { font-size: 28pt; font-weight: 700; color: #22d3ee; }
 QLabel#statusBig { font-size: 13pt; font-weight: 700; color: #f8fafc; }
 QLabel#stepActive {
     background: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #0d9488, stop:1 #6366f1);
@@ -107,6 +108,9 @@ QPushButton#primary {
 QPushButton#primary:hover {
     background: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #14b8a6, stop:1 #818cf8);
     border-color: #14b8a6;
+}
+QPushButton#primary:disabled {
+    background: #2a2f3a; border: 1px solid #262b36; color: #5b6474;
 }
 QComboBox, QLineEdit {
     background: #0a0d12; border: 1px solid #2e3442; border-radius: 8px;
@@ -143,6 +147,14 @@ QScrollBar:vertical { background: #0a0d12; width: 12px; border: none; }
 QScrollBar::handle:vertical { background: #2e3442; border-radius: 6px; min-height: 30px; }
 QScrollBar::handle:vertical:hover { background: #22d3ee; }
 """
+
+
+# Frame ikon spinner (v0.1.2): karakter lingkaran seperempat yang berganti
+# lewat QTimer — tanpa file gambar/GIF eksternal, jadi tidak perlu
+# di-bundle PyInstaller. "◐◑◒◓" didukung font Segoe UI di Windows.
+# Lebar widget dibuat tetap (fixed size) supaya layout tidak loncat
+# saat karakternya berganti.
+SPIN_FRAMES = ("◐", "◑", "◒", "◓")
 
 
 class ModernDialog(QDialog):
@@ -342,6 +354,7 @@ class MainWindow(QMainWindow):
         self._spin_timer = QTimer(self)
         self._spin_timer.timeout.connect(self._tick_spinner)
         self._spin_dots = 0
+        self._spin_frame = 0
 
         central = QWidget()
         self.setCentralWidget(central)
@@ -751,14 +764,33 @@ class MainWindow(QMainWindow):
         self.spinner_label.setAlignment(Qt.AlignCenter)
         self.spinner_label.setObjectName("muted")
         left_layout.addWidget(self.spinner_label)
-        self.percent_label = QLabel("0%")
+        # v0.1.2: persen/progress TIDAK ditampilkan sebelum export ditekan.
+        # Kalau sudah tampil "0%" sejak awal, user mengira export sudah
+        # jalan tapi macet. Keduanya baru dimunculkan di export_video().
+        # Ikon spinner ada di LUAR (di samping kiri) angka persen, dalam
+        # satu baris terpusat: [ikon muter] [0%]. Lebar ikon dibuat tetap
+        # supaya baris tidak loncat saat karakternya berganti.
+        percent_row = QHBoxLayout()
+        percent_row.setSpacing(12)
+        percent_row.addStretch()
+        self.spinner_icon = QLabel("")
+        self.spinner_icon.setObjectName("spinnerIcon")
+        self.spinner_icon.setAlignment(Qt.AlignCenter)
+        self.spinner_icon.setFixedSize(40, 56)
+        self.spinner_icon.setVisible(False)
+        percent_row.addWidget(self.spinner_icon)
+        self.percent_label = QLabel("")
         self.percent_label.setObjectName("bigPercent")
         self.percent_label.setAlignment(Qt.AlignCenter)
-        left_layout.addWidget(self.percent_label)
+        self.percent_label.setVisible(False)
+        percent_row.addWidget(self.percent_label)
+        percent_row.addStretch()
+        left_layout.addLayout(percent_row)
         self.big_progress = QProgressBar()
         self.big_progress.setFixedHeight(22)
         self.big_progress.setRange(0, 100)
         self.big_progress.setValue(0)
+        self.big_progress.setVisible(False)
         left_layout.addWidget(self.big_progress)
         self.speed_label = QLabel("")
         self.speed_label.setAlignment(Qt.AlignCenter)
@@ -796,11 +828,33 @@ class MainWindow(QMainWindow):
         layout.addWidget(right_box, stretch=2)
         return page
 
+    def _set_page4_idle(self):
+        """Kembalikan halaman 4 ke state idle (v0.1.2).
+
+        Persen dikosongkan + disembunyikan, progress bar disembunyikan,
+        spinner dan speed dikosongkan. Status dan ringkasan file TIDAK
+        disentuh di sini — pemanggil yang mengaturnya.
+        """
+        self.percent_label.setText("")
+        self.percent_label.setVisible(False)
+        self.big_progress.setValue(0)
+        self.big_progress.setVisible(False)
+        self.spinner_icon.setText("")
+        self.spinner_icon.setVisible(False)
+        self._spin_frame = 0
+        self.spinner_label.setText("")
+        self.speed_label.setText("")
+
     def _refresh_page4_summary(self):
+        # Kalau export sedang jalan, jangan reset tampilannya — persen
+        # dan progress bar harus tetap terlihat selama export.
+        if self.worker is not None and self.worker.isRunning():
+            return
         if not self.segments:
             self.status_big.setText("Belum ada segmen")
             self.current_file_label.setText("Kembali ke halaman 2 dan buat segmen crop.")
             self.btn_start_export.setEnabled(False)
+            self._set_page4_idle()
             return
         self.btn_start_export.setEnabled(True)
         total = total_duration(self.duration, self.segments)
@@ -811,6 +865,9 @@ class MainWindow(QMainWindow):
             f"Durasi hasil {format_time(total)}  •  {preset}  •  "
             f"{speed_cfg.get('label', '')}  •  ke {self.output_edit.text()}"
         )
+        # v0.1.2: masuk halaman 4 tanpa export yang jalan = idle, jadi
+        # jangan biarkan sisa 100% / 0% dari export sebelumnya nyangkut.
+        self._set_page4_idle()
 
     # ---------- Navigasi wizard ----------
     def _go_to_page(self, index):
@@ -862,9 +919,10 @@ class MainWindow(QMainWindow):
         self.segments = []
         self.table.setRowCount(0)
         self._update_seg_status()
-        self.big_progress.setValue(0)
-        self.percent_label.setText("0%")
-        self.speed_label.setText("")
+        self._spin_timer.stop()
+        # v0.1.2: reset ke idle — persen kosong + disembunyikan,
+        # bukan "0%" yang kelihatan seperti export macet.
+        self._set_page4_idle()
         self._export_start = 0.0
         self._last_speed = ""
         self._last_pct = 0
@@ -894,6 +952,10 @@ class MainWindow(QMainWindow):
     def _tick_spinner(self):
         self._spin_dots = (self._spin_dots + 1) % 4
         self.spinner_label.setText("Memproses" + "." * self._spin_dots)
+        # Ikon muter: ganti frame tiap tick (150ms). Hanya kelihatan
+        # saat export jalan, karena spinner_icon hidden di state idle.
+        self._spin_frame = (self._spin_frame + 1) % len(SPIN_FRAMES)
+        self.spinner_icon.setText(SPIN_FRAMES[self._spin_frame])
 
     def pick_file(self):
         path, _ = QFileDialog.getOpenFileName(
@@ -967,9 +1029,18 @@ class MainWindow(QMainWindow):
         self._go_to_page(3)
         self.status_big.setText("Mengexport...")
         self.spinner_label.setText("Memproses")
-        self._spin_timer.start(400)
+        # v0.1.2: ikon spinner mulai berputar di sini (150ms/frame),
+        # di samping kiri angka persen. Sebelumnya hidden di state idle.
+        self._spin_frame = 0
+        self.spinner_icon.setText(SPIN_FRAMES[0])
+        self.spinner_icon.setVisible(True)
+        self._spin_timer.start(150)
+        # v0.1.2: persen/progress BARU dimunculkan di sini, saat export
+        # benar-benar dimulai (sebelumnya disembunyikan di state idle).
         self.big_progress.setValue(0)
+        self.big_progress.setVisible(True)
         self.percent_label.setText("0%")
+        self.percent_label.setVisible(True)
         self.speed_label.setText("")
         self._export_start = time.monotonic()
         self._last_speed = ""
@@ -1022,14 +1093,21 @@ class MainWindow(QMainWindow):
 
     def _on_export_progress(self, pct):
         self._last_pct = pct
+        self.big_progress.setVisible(True)
         self.big_progress.setValue(pct)
+        self.percent_label.setVisible(True)
         self.percent_label.setText(f"{pct}%")
         self._update_speed_eta_label()
 
     def _on_export_done(self, result):
         self._spin_timer.stop()
         self.spinner_label.setText("")
+        # Selesai: spinner berhenti + disembunyikan, persen 100% tetap tampil.
+        self.spinner_icon.setText("")
+        self.spinner_icon.setVisible(False)
+        self.big_progress.setVisible(True)
         self.big_progress.setValue(100)
+        self.percent_label.setVisible(True)
         self.percent_label.setText("100%")
         self.speed_label.setText("")
         self.status_big.setText("Selesai! Video berhasil dibuat.")
@@ -1047,6 +1125,13 @@ class MainWindow(QMainWindow):
     def _on_export_failed(self, msg):
         self._spin_timer.stop()
         self.spinner_label.setText("")
+        # Gagal: spinner berhenti + disembunyikan.
+        self.spinner_icon.setText("")
+        self.spinner_icon.setVisible(False)
+        # Gagal itu sesudah export ditekan, jadi persen/progress boleh
+        # tetap terlihat (menunjukkan progres terakhir sebelum gagal).
+        self.big_progress.setVisible(True)
+        self.percent_label.setVisible(True)
         self.speed_label.setText("")
         self.status_big.setText("Export gagal")
         self.current_file_label.setText(msg)
