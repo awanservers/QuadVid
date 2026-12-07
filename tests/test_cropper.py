@@ -3,6 +3,7 @@ import pytest
 
 from app.cropper import (
     EXPORT_PRESETS,
+    SPEED_PRESETS,
     build_export_command,
     build_filter_complex,
     crop_regions,
@@ -95,6 +96,9 @@ def test_build_filter_complex_grid6():
 
 
 def test_build_export_command():
+    # CATATAN v0.1.1: default speed berubah dari "seimbang" (libx265 medium
+    # CRF 23, v0.1.0) jadi "cepat" (libx265 veryfast CRF 24) karena v0.1.0
+    # terlalu lambat di CPU. Tes ini disesuaikan dengan sadar.
     cmd = build_export_command(
         "ffmpeg", "master.mp4", _segments_mirror(), 600, "720p", "hasil.mp4",
     )
@@ -104,11 +108,41 @@ def test_build_export_command():
     assert "crop=960:540:0:0" in fc
     assert "scale=1280:720" in fc
     assert "libx265" in cmd
-    assert "23" in cmd  # CRF 23
+    assert "veryfast" in cmd
+    assert "24" in cmd  # CRF 24 (preset cepat)
     assert "aac" in cmd and "128k" in cmd
     assert cmd[-1] == "hasil.mp4"
     # Satu perintah saja, tidak ada export per-segmen di tengah.
     assert cmd.count("ffmpeg") == 1
+
+
+def test_build_export_command_speed_seimbang():
+    # Perilaku v0.1.0: libx265 medium CRF 23.
+    cmd = build_export_command(
+        "ffmpeg", "master.mp4", _segments_mirror(), 600, "720p", "hasil.mp4",
+        speed="seimbang",
+    )
+    assert "libx265" in cmd
+    assert "medium" in cmd
+    assert "23" in cmd
+
+
+def test_build_export_command_speed_paling_cepat():
+    cmd = build_export_command(
+        "ffmpeg", "master.mp4", _segments_mirror(), 600, "720p", "hasil.mp4",
+        speed="paling_cepat",
+    )
+    assert "libx264" in cmd
+    assert "veryfast" in cmd
+    assert "23" in cmd
+
+
+def test_build_export_command_speed_tidak_dikenal():
+    with pytest.raises(ValueError):
+        build_export_command(
+            "ffmpeg", "master.mp4", _segments_mirror(), 600, "720p",
+            "hasil.mp4", speed="super_cepat",
+        )
 
 
 def test_build_export_command_fhd():
@@ -124,3 +158,16 @@ def test_export_presets():
     assert EXPORT_PRESETS["720p"]["height"] == 720
     assert EXPORT_PRESETS["1080p"]["width"] == 1920
     assert EXPORT_PRESETS["1080p"]["height"] == 1080
+
+
+def test_speed_presets():
+    assert SPEED_PRESETS["seimbang"]["codec"] == "libx265"
+    assert SPEED_PRESETS["seimbang"]["preset"] == "medium"
+    assert SPEED_PRESETS["seimbang"]["crf"] == 23
+    assert SPEED_PRESETS["cepat"]["codec"] == "libx265"
+    assert SPEED_PRESETS["cepat"]["preset"] == "veryfast"
+    assert SPEED_PRESETS["cepat"]["crf"] == 24
+    assert SPEED_PRESETS["paling_cepat"]["codec"] == "libx264"
+    assert SPEED_PRESETS["paling_cepat"]["preset"] == "veryfast"
+    assert SPEED_PRESETS["paling_cepat"]["crf"] == 23
+    assert len(SPEED_PRESETS) == 3
