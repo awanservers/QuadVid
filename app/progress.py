@@ -83,6 +83,70 @@ def pct_from_seconds(done_seconds: float | None, total_seconds: float) -> int:
     return min(99, int(done_seconds / total_seconds * 100))
 
 
+# Kata kunci baris error ffmpeg (v0.1.5). Dipakai untuk mencari
+# penyebab ASLI kegagalan di stderr, karena baris terakhir stderr
+# biasanya hanya ringkasan (misal x265 [info] + "Conversion failed!")
+# yang tidak menjelaskan apa-apa — itu yang terjadi di export Sungai
+# yang gagal di v0.1.3 (kode 4294967284, penyebabnya tidak kelihatan).
+_ERROR_KEYWORDS = (
+    "error", "failed", "invalid", "no space", "permission denied",
+    "out of memory", "cannot", "unable", "not found", "no such",
+    "unsupported", "killed", "device", "initialization",
+)
+
+
+def extract_error_lines(stderr_text: str | None, max_lines: int = 8) -> list[str]:
+    """Ambil baris-baris error dari stderr ffmpeg (maks. max_lines).
+
+    Baris progress/stats ("frame= ... time= ... bitrate= ...") dan
+    ringkasan x265 [info] dilewati — keduanya bukan penyebab.
+    Baris "Conversion failed!" yang generik juga dilewati kalau ada
+    baris error yang lebih spesifik; kalau tidak ada baris spesifik
+    sama sekali, kembalikan [] (pemanggil memakai fallback tail).
+    Hasil di-dedupe dengan urutan tetap dipertahankan.
+    """
+    if not stderr_text:
+        return []
+    found: list[str] = []
+    seen: set[str] = set()
+    for raw in stderr_text.splitlines():
+        line = raw.strip()
+        if not line or line in seen:
+            continue
+        low = line.lower()
+        # Bukan baris error: progress stats dan ringkasan encoder.
+        if "time=" in low and "bitrate=" in low:
+            continue
+        if "[info]" in low:
+            continue
+        if low.startswith("conversion failed"):
+            continue
+        if not any(word in low for word in _ERROR_KEYWORDS):
+            continue
+        seen.add(line)
+        found.append(line)
+        if len(found) >= max_lines:
+            break
+    return found
+
+
+def format_ffmpeg_error(returncode: int | None, stderr_text: str | None) -> str:
+    """Pesan gagal yang informatif untuk dialog + log.
+
+    Format: "ffmpeg gagal (kode X):" lalu baris-baris error yang
+    ditemukan (paling informatif di atas). Kalau tidak ada baris
+    error yang spesifik, fallback ke 500 karakter terakhir stderr
+    (perilaku lama) supaya dialog tidak kosong.
+    """
+    lines = extract_error_lines(stderr_text)
+    if lines:
+        detail = "\n".join(lines)
+    else:
+        tail = (stderr_text or "").strip()[-500:]
+        detail = tail if tail else "(tidak ada pesan error dari ffmpeg)"
+    return f"ffmpeg gagal (kode {returncode}):\n{detail}"[:1500]
+
+
 def run_ffmpeg_with_progress(
     cmd: list[str],
     total_seconds: float,
@@ -102,7 +166,11 @@ def run_ffmpeg_with_progress(
       berubah; on_speed(value) tiap kali ada nilai speed numerik.
     - on_proc(proc) dipanggil tepat setelah Popen, supaya pemanggil
       (ExportWorker.stop) bisa terminate prosesnya dari luar.
-    - Return (returncode, stderr_terakhir_4000_karakter).
+    - Return (returncode, stderr_lengkap). v0.1.5: stderr LENGKAP
+      (bukan cuma 4000 karakter terakhir) supaya penyebab gagal
+      bisa dicari (extract_error_lines) dan disimpan ke file log.
+      Ukurannya aman: dengan -nostats, stderr hanya berisi info
+      awal + peringatan + ringkasan akhir, bukan stats tiap detik.
     """
     proc = subprocess.Popen(
         cmd,
@@ -163,5 +231,5 @@ def run_ffmpeg_with_progress(
         proc.wait()
     finally:
         drain_thread.join(timeout=5)
-    stderr_tail = "".join(stderr_lines)[-4000:]
-    return proc.returncode, stderr_tail
+    # v0.1.5: kembalikan stderr LENGKAP untuk diagnosis (lihat docstring).
+    return proc.returncode, "".join(stderr_lines)
