@@ -1,4 +1,4 @@
-# QuadVid v0.1.0
+# QuadVid v0.1.1
 
 Aplikasi Windows ringan untuk **crop spasial 1 video master jadi video panjang**,
 pakai ffmpeg. Bukan gabung banyak video, bukan potong waktu.
@@ -19,8 +19,18 @@ concat), supaya kualitas tidak turun dan file tetap kecil.
 
 ## Export
 
-- Preset: **720p (1280x720)** atau **FHD (1920x1080)**, 30fps, H.265
-  (libx265, CRF 23, preset medium), audio AAC 128k.
+- Preset: **720p (1280x720)** atau **FHD (1920x1080)**, 30fps, audio
+  AAC 128k.
+- Kecepatan export (baru di v0.1.1, karena v0.1.0 lambat — masih 0%
+  setelah 2 menit untuk output 40 menit):
+  - **Seimbang** — H.265 (libx265) preset medium, CRF 23. Paling kecil
+    filenya, paling lambat (~0,3-0,6x realtime di CPU).
+  - **Cepat (disarankan)** — H.265 (libx265) preset veryfast, CRF 24.
+    2-3x lebih cepat dari Seimbang, file cuma sedikit lebih besar.
+  - **Paling Cepat** — H.264 (libx264) preset veryfast, CRF 23.
+    Paling cepat, tapi file lebih besar dari H.265.
+  Selama export, halaman Proses menampilkan kecepatan (misal 1,2x)
+  dan perkiraan waktu selesai (ETA).
 - Saran otomatis dari resolusi sumber (ffprobe):
   - Sumber FHD (1920x1080) → saran **720p**. Crop 960x540 di-upscale
     ke 1280x720 cuma 1,33x, jadi lebih tajam, file lebih kecil.
@@ -56,7 +66,7 @@ python -m pytest tests/ -v -m ffmpeg          # end-to-end (butuh ffmpeg)
 
 ## Build Windows (GitHub Actions)
 
-Push tag `v0.1.0` → workflow build exe `QuadVid-v0.1.0.exe`
+Push tag `v0.1.1` → workflow build exe `QuadVid-v0.1.1.exe`
 (PyInstaller --onefile --windowed, ffmpeg dibundel).
 
 ## Rencana berikutnya (belum di v0.1)
