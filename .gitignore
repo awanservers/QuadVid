@@ -1,0 +1,17 @@
+__pycache__/
+*.pyc
+*.pyo
+.venv/
+venv/
+build/
+dist/
+*.spec
+ffmpeg/
+ffmpeg.zip
+ffmpeg-extracted/
+.pytest_cache/
+output/
+*.mp4
+*.mkv
+*.mov
+*.avi
