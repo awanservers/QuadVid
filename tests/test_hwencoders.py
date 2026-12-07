@@ -113,16 +113,30 @@ def test_estimate_output_bytes():
     assert estimate_output_bytes(60) == 60 * 5128 * 1000 // 8
 
 
-def test_check_output_disk_space():
-    ok, free, need = check_output_disk_space("/tmp", 1024)
+def test_check_output_disk_space(tmp_path):
+    # Pakai tmp_path (folder beneran di semua OS), BUKAN "/tmp":
+    # v0.1.5 gagal di CI Windows karena "/tmp" tidak ada di sana
+    # (C:\tmp tidak ada) sehingga disk_usage gagal dan free = -1.
+    ok, free, need = check_output_disk_space(tmp_path, 1024)
     assert ok is True
     assert free > 1024
     assert need == 1024
     # Butuh ruang yang mustahil besar -> tidak cukup.
-    ok2, free2, need2 = check_output_disk_space("/tmp", 10 ** 15)
+    ok2, free2, need2 = check_output_disk_space(tmp_path, 10 ** 15)
     assert ok2 is False
     assert free2 == free
     assert need2 == 10 ** 15
+
+
+def test_check_output_disk_space_path_tidak_ada_tidak_blokir():
+    """Kalau drive/path tidak bisa dicek, kembalikan (True, -1, need)
+    supaya export tidak diblokir oleh cek yang gagal — pemanggil
+    lanjut dengan catatan di log. Diuji di sini supaya perilaku
+    fallback ini tidak berubah diam-diam."""
+    ok, free, need = check_output_disk_space("/tidak/ada/jalan/ini", 1024)
+    assert ok is True
+    assert free == -1
+    assert need == 1024
 
 
 def test_format_bytes_id():
