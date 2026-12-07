@@ -127,6 +127,9 @@ def test_halaman_export_idle_tidak_tampilkan_persen(tmp_path):
         # Ringkasan tetap tampil (info berguna sebelum export).
         assert "Durasi hasil" in win.current_file_label.text()
         assert win.btn_start_export.isEnabled()
+        # v0.1.3: tombol Batalkan Export ada tapi nonaktif saat idle.
+        assert win.btn_cancel_export.text() == "Batalkan Export"
+        assert not win.btn_cancel_export.isEnabled()
         # Masuk ulang halaman 4 (misal dari halaman 3) tetap idle,
         # tidak nyangkut sisa persen dari export sebelumnya.
         win._go_to_page(2)
