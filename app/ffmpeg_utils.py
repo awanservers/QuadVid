@@ -128,6 +128,117 @@ def get_video_info(path: str | Path) -> dict:
     }
 
 
+# Encoder hardware yang dikenali (v0.1.5). QSV = Intel Quick Sync Video,
+# NVENC = NVIDIA, AMF = AMD. Yang dipakai QuadVid saat ini hanya QSV,
+# tapi deteksinya mencatat semuanya supaya log-nya informatif.
+HW_ENCODERS: tuple[str, ...] = (
+    "hevc_qsv", "h264_qsv", "av1_qsv",
+    "hevc_nvenc", "h264_nvenc", "av1_nvenc",
+    "hevc_amf", "h264_amf",
+)
+
+def parse_hw_encoders(encoders_text: str) -> dict[str, bool]:
+    """Parse output `ffmpeg -encoders` jadi {nama_encoder: tersedia}.
+
+    Murni string -> dict, supaya bisa dites tanpa ffmpeg beneran.
+    Encoder yang tidak muncul di output dianggap tidak tersedia.
+    """
+    import re
+
+    found: set[str] = set()
+    # Format baris: " V..... libx264  ..." atau " V....D av1_qsv ...".
+    # Kolom pertama V/A/S, lalu 5 karakter flag (titik atau huruf
+    # seperti D/E), lalu spasi dan nama encoder.
+    line_re = re.compile(r"^\s*[VAS].{5}\s+(\S+)\s")
+    for line in (encoders_text or "").splitlines():
+        match = line_re.match(line)
+        if match:
+            found.add(match.group(1))
+    return {name: name in found for name in HW_ENCODERS}
+
+
+def detect_hw_encoders(ffmpeg: str | None = None) -> dict[str, bool]:
+    """Deteksi encoder hardware dari `ffmpeg -hide_banner -encoders`.
+
+    Returns dict {nama: bool} untuk semua HW_ENCODERS. Kalau ffmpeg
+    tidak ditemukan / perintah gagal, semua False (bukan exception) —
+    pemanggil (GUI) tinggal menampilkan "tidak ditemukan".
+    """
+    try:
+        exe = ffmpeg or find_ffmpeg()
+        result = subprocess.run(
+            [exe, "-hide_banner", "-encoders"],
+            capture_output=True, text=True, timeout=15, **no_window_kwargs(),
+        )
+        if result.returncode != 0:
+            return {name: False for name in HW_ENCODERS}
+        return parse_hw_encoders(result.stdout or "")
+    except Exception:  # noqa: BLE001 - deteksi gagal = tidak tersedia
+        return {name: False for name in HW_ENCODERS}
+
+
+def select_qsv_codec(available: dict[str, bool] | None) -> str | None:
+    """Pilih encoder QSV yang bisa dipakai di mesin ini.
+
+    Utamakan hevc_qsv (tetap H.265, file tetap kecil — didukung Intel
+    HD generasi Skylake / HD 520 ke atas, termasuk i3 gen 11 Iris Xe).
+    Fallback ke h264_qsv untuk Intel HD lama yang belum bisa HEVC.
+    Return None kalau tidak ada QSV sama sekali (misal driver Intel
+    belum terinstall / bukan GPU Intel).
+    """
+    available = available or {}
+    if available.get("hevc_qsv"):
+        return "hevc_qsv"
+    if available.get("h264_qsv"):
+        return "h264_qsv"
+    return None
+
+
+def estimate_output_bytes(
+    total_seconds: float,
+    video_bitrate_kbps: int = 5000,
+    audio_bitrate_kbps: int = 128,
+) -> int:
+    """Perkiraan ukuran file hasil (byte) dari durasi total output.
+
+    Default bitrate video 5000 kbps = yang terukur di export Sungai
+    (bitrate=5047.1kbits/s di log ffmpeg), + audio AAC 128k. Ini
+    perkiraan kasar untuk cek ruang disk — bukan janji ukuran persis.
+    """
+    if total_seconds <= 0:
+        return 0
+    total_kbps = int(video_bitrate_kbps) + int(audio_bitrate_kbps)
+    return int(total_seconds * total_kbps * 1000 / 8)
+
+
+def check_output_disk_space(
+    output_dir: str | Path, needed_bytes: int
+) -> tuple[bool, int, int]:
+    """Cek ruang kosong di drive folder output.
+
+    Returns (cukup, ruang_kosong_byte, butuh_byte). Kalau drive tidak
+    bisa dicek (misal path belum ada / drive belum siap), kembalikan
+    (True, -1, needed) supaya export tidak diblokir oleh cek yang
+    gagal — pemanggil boleh lanjut dengan catatan di log.
+    """
+    try:
+        usage = shutil.disk_usage(str(output_dir))
+        return usage.free >= needed_bytes, int(usage.free), int(needed_bytes)
+    except Exception:  # noqa: BLE001 - cek gagal = jangan blokir export
+        return True, -1, int(needed_bytes)
+
+
+def format_bytes_id(byte_count: int) -> str:
+    """Byte -> '12,3 GB' / '850 MB' (format Indonesia, koma desimal)."""
+    if byte_count < 0:
+        return "-"
+    if byte_count >= 1024 ** 3:
+        return f"{byte_count / 1024 ** 3:,.1f} GB".replace(".", ",")
+    if byte_count >= 1024 ** 2:
+        return f"{byte_count / 1024 ** 2:,.1f} MB".replace(".", ",")
+    return f"{byte_count} byte"
+
+
 def suggest_preset(width: int, height: int) -> str:
     """Saran export dari resolusi sumber.
 
