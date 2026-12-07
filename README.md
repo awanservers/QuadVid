@@ -1,4 +1,4 @@
-# QuadVid v0.1.2
+# QuadVid v0.1.3
 
 Aplikasi Windows ringan untuk **crop spasial 1 video master jadi video panjang**,
 pakai ffmpeg. Bukan gabung banyak video, bukan potong waktu.
@@ -66,11 +66,20 @@ python -m pytest tests/ -v -m ffmpeg          # end-to-end (butuh ffmpeg)
 
 ## Build Windows (GitHub Actions)
 
-Push tag `v0.1.2` → workflow build exe `QuadVid-v0.1.2.exe`
+Push tag `v0.1.3` → workflow build exe `QuadVid-v0.1.3.exe`
 (PyInstaller --onefile --windowed, ffmpeg dibundel).
 
 ## Changelog singkat
 
+- **v0.1.3** — Perbaikan bug persen export yang diam di 0%: progress
+  ffmpeg sekarang dibaca line-by-line dengan `readline()` (bufsize=1)
+  dan stderr dikuras di thread terpisah, jadi persen bergerak selama
+  export berjalan. Persen juga dihitung dari `out_time_us`
+  (mikrodetik) — sebelumnya rumus memakai `out_time_ms` yang di
+  ffmpeg 8/9 ternyata juga berisi mikrodetik, jadi persen langsung
+  melonjak ke 99. Ditambah tombol "Batalkan Export" dan closeEvent
+  yang bersih: menutup app saat export berjalan mematikan ffmpeg
+  (sebelumnya ffmpeg jadi proses yatim dan CPU 100%).
 - **v0.1.2** — Perbaikan UX halaman Export: sebelum tombol Mulai Export
   ditekan, persen dan progress bar disembunyikan (dulu tampil "0%"
   sejak awal, dikira export sudah jalan tapi macet). Persen baru
