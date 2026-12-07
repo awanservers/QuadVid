@@ -71,7 +71,13 @@ def test_main_window_terbangun_dan_semua_halaman_bisa_dibuka():
         assert win.speed_combo.findData("seimbang") >= 0
         assert win.speed_combo.findData("cepat") >= 0
         assert win.speed_combo.findData("paling_cepat") >= 0
+        # v0.1.5: preset hardware Intel QuickSync, default TETAP cepat
+        # (CPU) — hardware hanya dipilih user secara sadar.
+        assert win.speed_combo.findData("hardware") >= 0
         assert win.speed_combo.currentData() == "cepat"
+        # v0.1.5: label status QuickSync ada di halaman 3.
+        assert win.hw_label is not None
+        assert "QuickSync" in win.hw_label.text()
     finally:
         win.close()
 
@@ -310,6 +316,38 @@ def test_source_konfirmasi_tutup():
     # Label tombol utama dialog bisa diubah (bukan hardcoded "OK" lagi).
     assert "primary_text" in src
     assert 'QPushButton(primary_text)' in src
+
+
+def test_source_hardware_quicksync_dan_error_log():
+    """Tes source (tanpa QApplication) v0.1.5: preset hardware +
+    deteksi QSV + cek disk + log error lengkap ada di gui.py.
+
+    Jalan walau di VM tanpa libEGL, supaya regresi ketangkap.
+    """
+    from pathlib import Path
+
+    src = Path(__file__).resolve().parent.parent.joinpath("app", "gui.py").read_text(
+        encoding="utf-8"
+    )
+    # Preset hardware + deteksi + fallback.
+    assert "select_qsv_codec" in src
+    assert "detect_hw_encoders" in src
+    assert "Intel QuickSync tidak ditemukan" in src
+    assert "Coba update driver Intel Graphics" in src
+    assert "hw_label" in src
+    assert "QuickSync" in src
+    # Cek ruang disk sebelum export.
+    assert "check_output_disk_space" in src
+    assert "estimate_output_bytes" in src
+    assert "Ruang disk tidak cukup" in src
+    # Error gagal: pesan diformat dari baris error + log lengkap disimpan.
+    assert "format_ffmpeg_error" in src
+    assert "_write_ffmpeg_log" in src
+    assert ".ffmpeg.log" in src
+    # Dialog gagal lama (500 karakter terakhir) sudah tidak dipakai.
+    assert "stderr_tail[-500:]" not in src
+    # Codec hardware diteruskan ke worker.
+    assert "codec=hw_codec" in src
 
 
 def test_source_halaman_export_idle_disembunyikan():
