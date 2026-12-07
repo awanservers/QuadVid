@@ -67,6 +67,11 @@ def test_main_window_terbangun_dan_semua_halaman_bisa_dibuka():
         # Halaman 3: preset export berisi 720p dan FHD.
         assert win.preset_combo.findData("720p") >= 0
         assert win.preset_combo.findData("1080p") >= 0
+        # Halaman 3 (v0.1.1): combo kecepatan berisi 3 pilihan, default cepat.
+        assert win.speed_combo.findData("seimbang") >= 0
+        assert win.speed_combo.findData("cepat") >= 0
+        assert win.speed_combo.findData("paling_cepat") >= 0
+        assert win.speed_combo.currentData() == "cepat"
     finally:
         win.close()
 
