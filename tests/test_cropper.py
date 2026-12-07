@@ -170,4 +170,43 @@ def test_speed_presets():
     assert SPEED_PRESETS["paling_cepat"]["codec"] == "libx264"
     assert SPEED_PRESETS["paling_cepat"]["preset"] == "veryfast"
     assert SPEED_PRESETS["paling_cepat"]["crf"] == 23
-    assert len(SPEED_PRESETS) == 3
+    # v0.1.5: preset hardware Intel QuickSync (hevc_qsv utama).
+    assert SPEED_PRESETS["hardware"]["codec"] == "hevc_qsv"
+    assert SPEED_PRESETS["hardware"]["preset"] == "veryfast"
+    assert SPEED_PRESETS["hardware"]["global_quality"] == 24
+    assert SPEED_PRESETS["hardware"]["hw"] is True
+    assert len(SPEED_PRESETS) == 4
+
+
+def test_build_export_command_hardware_qsv():
+    """v0.1.5: preset hardware memakai hevc_qsv + -global_quality.
+
+    QSV TIDAK pakai -crf (itu khusus libx265/libx264) dan tidak
+    pakai -pix_fmt (ffmpeg mengonversi otomatis ke format hardware).
+    """
+    cmd = build_export_command(
+        "ffmpeg", "master.mp4", _segments_mirror(), 600, "720p", "hasil.mp4",
+        speed="hardware",
+    )
+    assert "hevc_qsv" in cmd
+    assert "-global_quality" in cmd
+    assert "24" in cmd  # Q24 (global_quality 24)
+    assert "veryfast" in cmd
+    assert "-crf" not in cmd
+    assert "-pix_fmt" not in cmd
+    assert cmd[-1] == "hasil.mp4"
+
+
+def test_build_export_command_hardware_fallback_h264_qsv():
+    """v0.1.5: GPU Intel HD lama -> fallback h264_qsv via codec=.
+
+    Kualitas tetap -global_quality dari preset, bukan -crf.
+    """
+    cmd = build_export_command(
+        "ffmpeg", "master.mp4", _segments_mirror(), 600, "720p", "hasil.mp4",
+        speed="hardware", codec="h264_qsv",
+    )
+    assert "h264_qsv" in cmd
+    assert "hevc_qsv" not in cmd
+    assert "-global_quality" in cmd
+    assert "-crf" not in cmd
