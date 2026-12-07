@@ -35,6 +35,30 @@ EXPORT_PRESETS: dict[str, dict] = {
     },
 }
 
+# Preset kecepatan export (v0.1.1): v0.1.0 selalu pakai libx265 preset
+# medium CRF 23 di CPU — lambat (~0,3-0,6x realtime, masih 0% setelah
+# 2 menit untuk output 40 menit). "cepat" sekarang jadi default GUI.
+SPEED_PRESETS: dict[str, dict] = {
+    "seimbang": {
+        "label": "Seimbang — H.265, kualitas paling kecil",
+        "codec": "libx265",
+        "preset": "medium",
+        "crf": 23,
+    },
+    "cepat": {
+        "label": "Cepat — H.265 veryfast (disarankan)",
+        "codec": "libx265",
+        "preset": "veryfast",
+        "crf": 24,
+    },
+    "paling_cepat": {
+        "label": "Paling Cepat — H.264 veryfast, file lebih besar",
+        "codec": "libx264",
+        "preset": "veryfast",
+        "crf": 23,
+    },
+}
+
 # Nama tiap posisi crop, dibaca dari kiri ke kanan, atas ke bawah.
 _NAMES_4 = ["Kiri Atas", "Kanan Atas", "Kiri Bawah", "Kanan Bawah"]
 _NAMES_6 = [
@@ -193,13 +217,25 @@ def build_export_command(
     preset: str = "720p",
     output_path: str | Path = "output.mp4",
     has_audio: bool = True,
-    crf: int = 23,
+    crf: int | None = None,
+    speed: str = "cepat",
 ) -> list[str]:
     """Perintah ffmpeg lengkap (list, siap untuk subprocess).
 
-    Satu perintah, satu kali encode: libx265 CRF 23 preset medium,
+    Satu perintah, satu kali encode: codec/preset/CRF diambil dari
+    SPEED_PRESETS[speed] (default "cepat": libx265 veryfast CRF 24),
     audio AAC 128k, 30fps, +faststart supaya bisa langsung diputar.
+    Argumen crf eksplisit (kalau diisi) menimpa CRF dari preset.
     """
+    if speed not in SPEED_PRESETS:
+        raise ValueError(
+            f"Kecepatan export tidak dikenal: {speed!r} "
+            f"(pilih {', '.join(SPEED_PRESETS)})"
+        )
+    speed_cfg = SPEED_PRESETS[speed]
+    codec = speed_cfg["codec"]
+    ffmpeg_preset = speed_cfg["preset"]
+    crf_val = speed_cfg["crf"] if crf is None else crf
     filter_complex = build_filter_complex(segments, duration, preset, has_audio)
     cmd: list[str] = [
         ffmpeg, "-y",
@@ -210,7 +246,7 @@ def build_export_command(
     if has_audio:
         cmd += ["-map", "[a]"]
     cmd += [
-        "-c:v", "libx265", "-crf", str(crf), "-preset", "medium",
+        "-c:v", codec, "-crf", str(crf_val), "-preset", ffmpeg_preset,
         "-pix_fmt", "yuv420p",
     ]
     if has_audio:
