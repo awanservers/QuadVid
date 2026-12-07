@@ -57,11 +57,16 @@ from .cropper import (
 )
 from .ffmpeg_utils import (
     check_ffmpeg_available,
+    check_output_disk_space,
+    detect_hw_encoders,
+    estimate_output_bytes,
+    format_bytes_id,
     format_time,
     get_video_info,
     no_window_kwargs,
+    select_qsv_codec,
 )
-from .progress import run_ffmpeg_with_progress
+from .progress import format_ffmpeg_error, run_ffmpeg_with_progress
 
 STYLE = """
 QWidget { font-family: "Segoe UI", sans-serif; font-size: 10pt; color: #e6e9ef; }
@@ -291,7 +296,7 @@ class ExportWorker(QThread):
     cancelled = Signal()
 
     def __init__(self, input_path, segments, duration, preset, output_path,
-                 has_audio=True, speed="cepat"):
+                 has_audio=True, speed="cepat", codec=None):
         super().__init__()
         self.input_path = Path(input_path)
         self.segments = list(segments)
@@ -300,6 +305,9 @@ class ExportWorker(QThread):
         self.output_path = Path(output_path)
         self.has_audio = has_audio
         self.speed = speed
+        # v0.1.5: codec hardware hasil resolusi GUI (hevc_qsv / h264_qsv).
+        # None = pakai codec dari SPEED_PRESETS[speed].
+        self.codec = codec
         self.total = total_duration(duration, segments)
         self.proc = None
         self._stopped = False
@@ -334,7 +342,7 @@ class ExportWorker(QThread):
             cmd = build_export_command(
                 ffmpeg, self.input_path, self.segments, self.duration,
                 self.preset, self.output_path, has_audio=self.has_audio,
-                speed=self.speed,
+                speed=self.speed, codec=self.codec,
             )
             # Sisipkan -progress sebelum file output (elemen terakhir).
             cmd = cmd[:-1] + ["-progress", "pipe:1", "-nostats", cmd[-1]]
@@ -352,7 +360,10 @@ class ExportWorker(QThread):
                     last_emit[0] = now
                     self.speed_updated.emit(f"{value:.2f}x")
 
-            returncode, stderr_tail = run_ffmpeg_with_progress(
+            # v0.1.5: run_ffmpeg_with_progress mengembalikan stderr
+            # LENGKAP (bukan cuma 500 karakter terakhir), supaya penyebab
+            # gagal bisa dicari dan disimpan ke file log.
+            returncode, stderr_text = run_ffmpeg_with_progress(
                 cmd, self.total, _on_pct, _on_speed,
                 no_window_kwargs(), on_proc=lambda p: setattr(self, "proc", p),
             )
@@ -361,9 +372,11 @@ class ExportWorker(QThread):
                 self.cancelled.emit()
                 return
             if returncode != 0:
-                raise RuntimeError(
-                    f"ffmpeg gagal (kode {returncode}): {stderr_tail[-500:]}"
-                )
+                log_path = self._write_ffmpeg_log(stderr_text)
+                msg = format_ffmpeg_error(returncode, stderr_text)
+                if log_path:
+                    msg += f"\nLog lengkap ffmpeg: {log_path}"
+                raise RuntimeError(msg)
             self.progress.emit(100)
             self.finished_ok.emit(str(self.output_path))
         except Exception as exc:  # noqa: BLE001
@@ -372,6 +385,26 @@ class ExportWorker(QThread):
                 self.cancelled.emit()
             else:
                 self.failed.emit(str(exc))
+
+    def _write_ffmpeg_log(self, stderr_text: str) -> str | None:
+        """Simpan stderr ffmpeg lengkap ke file di samping output.
+
+        Misal output "Sungai_crop4_720p.mp4" -> log
+        "Sungai_crop4_720p.ffmpeg.log". Best-effort: kalau gagal
+        ditulis (misal folder tidak bisa ditulis), kembalikan None
+        dan export tetap dilaporkan gagal seperti biasa.
+        v0.1.5: dulu dialog gagal hanya menampilkan 500 karakter
+        terakhir stderr (ringkasan x265 + "Conversion failed!") sehingga
+        penyebab asli kegagalan tidak kelihatan.
+        """
+        try:
+            log_path = self.output_path.with_name(
+                f"{self.output_path.stem}.ffmpeg.log"
+            )
+            log_path.write_text(stderr_text or "(stderr kosong)", encoding="utf-8")
+            return str(log_path)
+        except Exception:  # noqa: BLE001 - log gagal ditulis, bukan fatal
+            return None
 
 
 class MainWindow(QMainWindow):
@@ -390,6 +423,9 @@ class MainWindow(QMainWindow):
         self.video_info: dict = {}
         self.segments: list[CropSegment] = []
         self.grid = 4
+        # v0.1.5: hasil deteksi encoder hardware ({nama: tersedia}),
+        # diisi di akhir __init__ lewat detect_hw_encoders().
+        self.hw_encoders: dict[str, bool] = {}
         self.worker: ExportWorker | None = None
         self._export_start = 0.0
         self._last_speed = ""
@@ -485,6 +521,28 @@ class MainWindow(QMainWindow):
                 "warning", "ffmpeg tidak ditemukan",
                 "ffmpeg tidak ditemukan di komputer ini.\n\n"
                 "Aplikasi butuh ffmpeg untuk crop dan export video.",
+            )
+        # v0.1.5: deteksi encoder hardware sekali saat startup.
+        # Hasilnya dipakai untuk preset "hardware" (QuickSync) dan
+        # ditampilkan di halaman 3. Default kecepatan TETAP "cepat"
+        # (CPU) — preset hardware hanya dipilih user secara sadar,
+        # tidak otomatis, supaya aman di mesin tanpa GPU.
+        try:
+            self.hw_encoders = detect_hw_encoders()
+        except Exception:  # noqa: BLE001 - deteksi gagal = tidak tersedia
+            self.hw_encoders = {}
+        qsv = select_qsv_codec(self.hw_encoders)
+        if qsv == "hevc_qsv":
+            self._log("QuickSync: hevc_qsv tersedia (Intel, H.265 hardware)")
+        elif qsv == "h264_qsv":
+            self._log(
+                "QuickSync: hevc_qsv tidak didukung GPU ini, "
+                "fallback h264_qsv tersedia (H.264 hardware)"
+            )
+        else:
+            self._log(
+                "QuickSync: tidak ditemukan di laptop ini "
+                "(cek driver Intel Graphics)"
             )
 
     # ---------- Halaman 1: Pilih Video Master ----------
@@ -762,6 +820,12 @@ class MainWindow(QMainWindow):
             self.speed_combo.setCurrentIndex(idx_cepat)
         speed_row.addWidget(self.speed_combo, stretch=1)
         box_layout.addLayout(speed_row)
+        # v0.1.5: status deteksi QuickSync, supaya user tahu preset
+        # "hardware" bisa dipakai atau tidak SEBELUM menekan export.
+        self.hw_label = QLabel("")
+        self.hw_label.setObjectName("muted")
+        self.hw_label.setWordWrap(True)
+        box_layout.addWidget(self.hw_label)
         layout.addWidget(box)
 
         self.summary_box = QGroupBox("Ringkasan")
@@ -773,7 +837,44 @@ class MainWindow(QMainWindow):
         layout.addStretch()
         return page
 
+    def _hw_status_text(self) -> str:
+        """Teks status QuickSync untuk halaman 3 (v0.1.5)."""
+        qsv = select_qsv_codec(self.hw_encoders)
+        if qsv == "hevc_qsv":
+            return "Intel QuickSync: hevc_qsv tersedia (H.265 hardware)"
+        if qsv == "h264_qsv":
+            return (
+                "Intel QuickSync: hevc_qsv tidak didukung GPU ini, "
+                "fallback h264_qsv tersedia (H.264 hardware)"
+            )
+        return (
+            "Intel QuickSync: tidak ditemukan di laptop ini "
+            "(cek driver Intel Graphics)"
+        )
+
+    def _speed_summary_text(self, speed_key: str) -> str:
+        """Teks codec+kualitas untuk ringkasan, misal
+        'libx265 veryfast CRF 24' atau 'hevc_qsv veryfast Q24'.
+
+        Preset hardware menampilkan codec HASIL RESOLUSI deteksi
+        (hevc_qsv / h264_qsv), bukan selalu hevc_qsv.
+        """
+        speed_cfg = SPEED_PRESETS.get(speed_key, {})
+        codec = speed_cfg.get("codec", "-")
+        if speed_key == "hardware":
+            codec = select_qsv_codec(self.hw_encoders) or codec
+        if "global_quality" in speed_cfg:
+            return (
+                f"{codec} {speed_cfg.get('preset', '')} "
+                f"Q{speed_cfg.get('global_quality', '-')}"
+            )
+        return (
+            f"{codec} {speed_cfg.get('preset', '')} "
+            f"CRF {speed_cfg.get('crf', '-')}"
+        )
+
     def _refresh_page3(self):
+        self.hw_label.setText(self._hw_status_text())
         if self.table.rowCount():
             self.segments = self._read_segments()
         if not self.input_path or not self.segments:
@@ -782,13 +883,11 @@ class MainWindow(QMainWindow):
         total = total_duration(self.duration, self.segments)
         preset = self.preset_combo.currentData()
         size = EXPORT_PRESETS[preset]
-        speed_cfg = SPEED_PRESETS.get(self.speed_combo.currentData(), {})
         self.summary_label.setText(
             f"Video master: {self.input_path.name} ({format_time(self.duration)})\n"
             f"Segmen: {len(self.segments)}  •  Durasi hasil: {format_time(total)}\n"
             f"Export: {size['width']}x{size['height']} 30fps, "
-            f"{speed_cfg.get('codec', '-')} {speed_cfg.get('preset', '')} "
-            f"CRF {speed_cfg.get('crf', '-')}, AAC 128k"
+            f"{self._speed_summary_text(self.speed_combo.currentData())}, AAC 128k"
         )
 
     # ---------- Halaman 4: Proses ----------
@@ -1162,6 +1261,39 @@ class MainWindow(QMainWindow):
         segments = self._read_segments()
         preset = self.preset_combo.currentData()
         speed = self.speed_combo.currentData()
+        # v0.1.5: preset hardware — pastikan QSV benar-benar ada di
+        # mesin ini SEBELUM export dimulai, jangan biarkan ffmpeg gagal
+        # di tengah jalan dengan error yang membingungkan. Resolusi
+        # codec: hevc_qsv utama, fallback h264_qsv untuk GPU lama.
+        hw_codec = None
+        if speed == "hardware":
+            hw_codec = select_qsv_codec(self.hw_encoders)
+            if hw_codec is None:
+                self._show_dialog(
+                    "warning", "Intel QuickSync tidak ditemukan",
+                    "Encoder hardware Intel (QuickSync) tidak ditemukan "
+                    "di laptop ini.\n\n"
+                    "Coba update driver Intel Graphics, atau pakai "
+                    "preset Paling Cepat (H.264 CPU).",
+                )
+                return
+        # v0.1.5: cek ruang disk SEBELUM export — perkiraan ukuran
+        # hasil dari durasi total (bitrate ~5 Mbps + audio 128k).
+        # Kalau ruang kurang, gagalkan dengan pesan jelas, bukan gagal
+        # di tengah encode setelah file tumbuh (kasus yang dulu tidak
+        # bisa didiagnosis karena dialog hanya menampilkan ringkasan).
+        total_out = total_duration(self.duration, segments)
+        needed = estimate_output_bytes(total_out)
+        disk_ok, free_bytes, _need = check_output_disk_space(output_dir, needed)
+        if not disk_ok:
+            drive = Path(output_dir).drive or output_dir
+            self._show_dialog(
+                "warning", "Ruang disk tidak cukup",
+                f"Ruang kosong di {drive} hanya {format_bytes_id(free_bytes)}, "
+                f"sementara perkiraan file hasil ~{format_bytes_id(needed)}.\n\n"
+                "Kosongkan ruang dulu atau pilih folder output di drive lain.",
+            )
+            return
         stem = self.input_path.stem
         safe = "".join(c if c.isalnum() or c in "._-" else "_" for c in stem)
         output_path = Path(output_dir) / f"{safe}_crop{len(segments)}_{preset}.mp4"
@@ -1191,7 +1323,7 @@ class MainWindow(QMainWindow):
         self.worker = ExportWorker(
             self.input_path, segments, self.duration, preset, output_path,
             has_audio=bool(self.video_info.get("has_audio", True)),
-            speed=speed,
+            speed=speed, codec=hw_codec,
         )
         self.worker.progress.connect(self._on_export_progress)
         self.worker.speed_updated.connect(self._on_export_speed)
@@ -1200,6 +1332,8 @@ class MainWindow(QMainWindow):
         self.worker.cancelled.connect(self._on_export_cancelled)
         self.worker.start()
         speed_cfg = SPEED_PRESETS.get(speed, {})
+        if hw_codec:
+            self._log(f"Hardware: {hw_codec} (Intel QuickSync)")
         self._log(
             f"Mengexport {len(segments)} segmen ({format_time(total_duration(self.duration, segments))}) "
             f"ke {output_path} ... [{speed_cfg.get('label', speed)}]"
