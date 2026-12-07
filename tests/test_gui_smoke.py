@@ -142,6 +142,176 @@ def test_halaman_export_idle_tidak_tampilkan_persen(tmp_path):
         win.close()
 
 
+class _FakeCloseEvent:
+    """Pengganti QCloseEvent untuk memanggil closeEvent() langsung."""
+
+    def __init__(self):
+        self.accepted = False
+        self.ignored = False
+
+    def accept(self):
+        self.accepted = True
+
+    def ignore(self):
+        self.ignored = True
+
+
+class _FakeWorker:
+    """Worker pura-pura yang sedang berjalan, untuk tes closeEvent."""
+
+    def __init__(self):
+        self.stopped = False
+
+    def isRunning(self):
+        return True
+
+    def stop(self):
+        self.stopped = True
+
+    def wait(self, _ms):
+        return True
+
+
+def test_konfirmasi_tutup_saat_export_berjalan():
+    """v0.1.4: close saat export jalan harus bertanya dulu.
+
+    Pilih "Lanjutkan Export" -> close di-ignore, worker TIDAK di-stop.
+    Pilih "Tutup & Batalkan Export" -> worker.stop() dipanggil, close diterima.
+    """
+    _qapp()
+    from app.gui import MainWindow
+
+    win = MainWindow()
+    try:
+        win.show()
+        win.worker = _FakeWorker()
+        calls = []
+        win._show_dialog = lambda *a, **k: calls.append((a, k)) or False
+        ev = _FakeCloseEvent()
+        win.closeEvent(ev)
+        assert ev.ignored and not ev.accepted
+        assert not win.worker.stopped
+        assert len(calls) == 1
+        assert "Export sedang berjalan" in str(calls[0])
+        # Sekarang pilih tutup (secondary = True).
+        win._show_dialog = lambda *a, **k: True
+        ev2 = _FakeCloseEvent()
+        win.closeEvent(ev2)
+        assert ev2.accepted and not ev2.ignored
+        assert win.worker.stopped
+    finally:
+        win.close()
+
+
+def test_konfirmasi_tutup_saat_ada_video_tanpa_export():
+    """v0.1.4: ada video dipilih tapi tidak export -> dialog ringan.
+
+    Pilih "Tetap di Aplikasi" -> close di-ignore. Pilih "Tutup
+    Aplikasi" -> close diterima. Tanpa worker yang berjalan, stop()
+    tidak dipanggil (tidak ada yang perlu dimatikan).
+    """
+    _qapp()
+    from pathlib import Path
+
+    from app.gui import MainWindow
+
+    win = MainWindow()
+    try:
+        win.show()
+        win.input_path = Path("Sungai.mp4")
+        win._show_dialog = lambda *a, **k: False
+        ev = _FakeCloseEvent()
+        win.closeEvent(ev)
+        assert ev.ignored and not ev.accepted
+        win._show_dialog = lambda *a, **k: True
+        ev2 = _FakeCloseEvent()
+        win.closeEvent(ev2)
+        assert ev2.accepted and not ev2.ignored
+    finally:
+        win.close()
+
+
+def test_tutup_langsung_saat_aplikasi_masih_kosong():
+    """v0.1.4: belum ada video dipilih -> tutup langsung tanpa dialog."""
+    _qapp()
+    from app.gui import MainWindow
+
+    win = MainWindow()
+    try:
+        win.show()
+        assert win.input_path is None
+        calls = []
+        win._show_dialog = lambda *a, **k: calls.append(1) or True
+        ev = _FakeCloseEvent()
+        win.closeEvent(ev)
+        assert ev.accepted and not ev.ignored
+        assert calls == []
+    finally:
+        win.close()
+
+
+def test_dialog_konfirmasi_label_tombol_jelas():
+    """v0.1.4: tombol dialog tutup harus berlabel jelas, bukan "OK".
+
+    Tombol utama (aman, default) = "Tetap di Aplikasi", tombol kedua
+    (tutup) = "Tutup Aplikasi". Dibangun tanpa exec() supaya tidak blok.
+    """
+    _qapp()
+    from PySide6.QtWidgets import QPushButton
+
+    from app.gui import MainWindow, ModernDialog
+
+    win = MainWindow()
+    try:
+        win.show()
+        dlg = ModernDialog(
+            win, "warning", "Tutup QuadVid?",
+            "Pengaturan crop yang belum diexport akan hilang.",
+            secondary_text="Tutup Aplikasi",
+            primary_text="Tetap di Aplikasi",
+        )
+        labels = {b.text() for b in dlg.findChildren(QPushButton)}
+        assert "Tetap di Aplikasi" in labels
+        assert "Tutup Aplikasi" in labels
+        assert "OK" not in labels
+    finally:
+        win.close()
+
+
+def test_source_konfirmasi_tutup():
+    """Tes source (tanpa QApplication): closeEvent + dialog tutup ada.
+
+    Jalan walau di VM tanpa libEGL, supaya regresi v0.1.4 ketangkap.
+    """
+    from pathlib import Path
+
+    src = Path(__file__).resolve().parent.parent.joinpath("app", "gui.py").read_text(
+        encoding="utf-8"
+    )
+    # closeEvent bertanya dulu, bukan langsung accept.
+    assert "def closeEvent(self, event):" in src
+    assert "def _confirm_close" in src
+    assert "event.ignore()" in src
+    # Kondisi 1: export sedang berjalan.
+    assert "Export sedang berjalan" in src
+    assert "Menutup aplikasi akan membatalkan export" in src
+    assert '"Lanjutkan Export"' in src
+    assert '"Tutup & Batalkan Export"' in src
+    # Kondisi 2: ada video dipilih, tidak export.
+    assert '"Tutup QuadVid?"' in src
+    assert "Pengaturan crop yang belum diexport akan hilang" in src
+    assert '"Tetap di Aplikasi"' in src
+    assert '"Tutup Aplikasi"' in src
+    # Kondisi 3: kosong -> tutup langsung (cek input_path di closeEvent).
+    assert "self.input_path" in src
+    # Setelah user mengiyakan tutup saat export: stop + tunggu (v0.1.3).
+    assert "worker.stop()" in src
+    assert "worker.wait(5000)" in src
+    # Label tombol utama dialog bisa diubah (bukan hardcoded "OK" lagi).
+    assert "primary_text" in src
+    assert 'QPushButton(primary_text)' in src
+
+
 def test_source_halaman_export_idle_disembunyikan():
     """Tes source (tanpa QApplication): gui.py harus menyembunyikan
     persen/progress di state idle dan memunculkannya lagi saat export.
