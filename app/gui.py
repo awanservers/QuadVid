@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 from PySide6.QtCore import Qt, QThread, Signal, QTimer
@@ -47,6 +48,7 @@ from PySide6.QtWidgets import (
 from . import __version__
 from .cropper import (
     EXPORT_PRESETS,
+    SPEED_PRESETS,
     CropSegment,
     build_export_command,
     crop_regions,
@@ -242,14 +244,19 @@ class ExportWorker(QThread):
     """Export video di thread sendiri supaya UI tidak beku.
 
     Menjalankan satu perintah ffmpeg (dari cropper.build_export_command)
-    dengan -progress pipe:1, lalu membaca out_time_ms untuk persen.
+    dengan -progress pipe:1, lalu membaca out_time_ms untuk persen dan
+    speed= untuk kecepatan encode (misal "1.23x"). Speed di-throttle:
+    hanya di-emit kalau nilainya berubah >= 0,1x atau sudah 5 detik
+    sejak emit terakhir, supaya log/GUI tidak kebanjiran sinyal.
     """
 
     progress = Signal(int)
+    speed_updated = Signal(str)
     finished_ok = Signal(str)
     failed = Signal(str)
 
-    def __init__(self, input_path, segments, duration, preset, output_path, has_audio=True):
+    def __init__(self, input_path, segments, duration, preset, output_path,
+                 has_audio=True, speed="cepat"):
         super().__init__()
         self.input_path = Path(input_path)
         self.segments = list(segments)
@@ -257,6 +264,7 @@ class ExportWorker(QThread):
         self.preset = preset
         self.output_path = Path(output_path)
         self.has_audio = has_audio
+        self.speed = speed
         self.total = total_duration(duration, segments)
 
     def run(self):
@@ -267,6 +275,7 @@ class ExportWorker(QThread):
             cmd = build_export_command(
                 ffmpeg, self.input_path, self.segments, self.duration,
                 self.preset, self.output_path, has_audio=self.has_audio,
+                speed=self.speed,
             )
             # Sisipkan -progress sebelum file output (elemen terakhir).
             cmd = cmd[:-1] + ["-progress", "pipe:1", "-nostats", cmd[-1]]
@@ -276,6 +285,8 @@ class ExportWorker(QThread):
                 text=True, **no_window_kwargs(),
             )
             assert proc.stdout is not None
+            last_speed = 0.0
+            last_emit = 0.0
             for line in proc.stdout:
                 line = line.strip()
                 if line.startswith("out_time_ms="):
@@ -286,6 +297,18 @@ class ExportWorker(QThread):
                     if self.total > 0:
                         pct = min(99, int(done_ms / 1000.0 / self.total * 100))
                         self.progress.emit(pct)
+                elif line.startswith("speed="):
+                    # Format ffmpeg: "speed=1.23x" (atau "speed=N/A").
+                    raw = line.split("=", 1)[1].strip().rstrip("x")
+                    try:
+                        value = float(raw)
+                    except ValueError:
+                        continue
+                    now = time.monotonic()
+                    if abs(value - last_speed) >= 0.1 or now - last_emit >= 5.0:
+                        last_speed = value
+                        last_emit = now
+                        self.speed_updated.emit(f"{value:.2f}x")
             _, stderr = proc.communicate()
             if proc.returncode != 0:
                 raise RuntimeError(f"ffmpeg gagal (kode {proc.returncode}): {(stderr or '')[-500:]}")
@@ -312,6 +335,9 @@ class MainWindow(QMainWindow):
         self.segments: list[CropSegment] = []
         self.grid = 4
         self.worker: ExportWorker | None = None
+        self._export_start = 0.0
+        self._last_speed = ""
+        self._last_pct = 0
         self.current_page = 0
         self._spin_timer = QTimer(self)
         self._spin_timer.timeout.connect(self._tick_spinner)
@@ -666,6 +692,19 @@ class MainWindow(QMainWindow):
         self.preset_combo.setCurrentIndex(0)
         preset_row.addWidget(self.preset_combo, stretch=1)
         box_layout.addLayout(preset_row)
+
+        # Kecepatan export (v0.1.1): v0.1.0 selalu libx265 medium dan
+        # lambat di CPU. Default "cepat" (libx265 veryfast).
+        speed_row = QHBoxLayout()
+        speed_row.addWidget(QLabel("Kecepatan export:"))
+        self.speed_combo = QComboBox()
+        for key, cfg in SPEED_PRESETS.items():
+            self.speed_combo.addItem(cfg["label"], key)
+        idx_cepat = self.speed_combo.findData("cepat")
+        if idx_cepat >= 0:
+            self.speed_combo.setCurrentIndex(idx_cepat)
+        speed_row.addWidget(self.speed_combo, stretch=1)
+        box_layout.addLayout(speed_row)
         layout.addWidget(box)
 
         self.summary_box = QGroupBox("Ringkasan")
@@ -686,10 +725,13 @@ class MainWindow(QMainWindow):
         total = total_duration(self.duration, self.segments)
         preset = self.preset_combo.currentData()
         size = EXPORT_PRESETS[preset]
+        speed_cfg = SPEED_PRESETS.get(self.speed_combo.currentData(), {})
         self.summary_label.setText(
             f"Video master: {self.input_path.name} ({format_time(self.duration)})\n"
             f"Segmen: {len(self.segments)}  •  Durasi hasil: {format_time(total)}\n"
-            f"Export: {size['width']}x{size['height']} 30fps, H.265 CRF 23, AAC 128k"
+            f"Export: {size['width']}x{size['height']} 30fps, "
+            f"{speed_cfg.get('codec', '-')} {speed_cfg.get('preset', '')} "
+            f"CRF {speed_cfg.get('crf', '-')}, AAC 128k"
         )
 
     # ---------- Halaman 4: Proses ----------
@@ -718,6 +760,11 @@ class MainWindow(QMainWindow):
         self.big_progress.setRange(0, 100)
         self.big_progress.setValue(0)
         left_layout.addWidget(self.big_progress)
+        self.speed_label = QLabel("")
+        self.speed_label.setAlignment(Qt.AlignCenter)
+        self.speed_label.setObjectName("muted")
+        self.speed_label.setWordWrap(True)
+        left_layout.addWidget(self.speed_label)
         self.current_file_label = QLabel("")
         self.current_file_label.setAlignment(Qt.AlignCenter)
         self.current_file_label.setObjectName("muted")
@@ -758,9 +805,11 @@ class MainWindow(QMainWindow):
         self.btn_start_export.setEnabled(True)
         total = total_duration(self.duration, self.segments)
         preset = self.preset_combo.currentData()
+        speed_cfg = SPEED_PRESETS.get(self.speed_combo.currentData(), {})
         self.status_big.setText(f"Siap export {len(self.segments)} segmen")
         self.current_file_label.setText(
-            f"Durasi hasil {format_time(total)}  •  {preset}  •  ke {self.output_edit.text()}"
+            f"Durasi hasil {format_time(total)}  •  {preset}  •  "
+            f"{speed_cfg.get('label', '')}  •  ke {self.output_edit.text()}"
         )
 
     # ---------- Navigasi wizard ----------
@@ -815,6 +864,10 @@ class MainWindow(QMainWindow):
         self._update_seg_status()
         self.big_progress.setValue(0)
         self.percent_label.setText("0%")
+        self.speed_label.setText("")
+        self._export_start = 0.0
+        self._last_speed = ""
+        self._last_pct = 0
         self.status_big.setText("Siap export")
         self.btn_open_folder.setEnabled(False)
         self.btn_start_export.setEnabled(True)
@@ -906,6 +959,7 @@ class MainWindow(QMainWindow):
             return
         segments = self._read_segments()
         preset = self.preset_combo.currentData()
+        speed = self.speed_combo.currentData()
         stem = self.input_path.stem
         safe = "".join(c if c.isalnum() or c in "._-" else "_" for c in stem)
         output_path = Path(output_dir) / f"{safe}_crop{len(segments)}_{preset}.mp4"
@@ -916,30 +970,68 @@ class MainWindow(QMainWindow):
         self._spin_timer.start(400)
         self.big_progress.setValue(0)
         self.percent_label.setText("0%")
+        self.speed_label.setText("")
+        self._export_start = time.monotonic()
+        self._last_speed = ""
+        self._last_pct = 0
         self.btn_start_export.setEnabled(False)
         self.btn_open_folder.setEnabled(False)
         self.worker = ExportWorker(
             self.input_path, segments, self.duration, preset, output_path,
             has_audio=bool(self.video_info.get("has_audio", True)),
+            speed=speed,
         )
         self.worker.progress.connect(self._on_export_progress)
+        self.worker.speed_updated.connect(self._on_export_speed)
         self.worker.finished_ok.connect(self._on_export_done)
         self.worker.failed.connect(self._on_export_failed)
         self.worker.start()
+        speed_cfg = SPEED_PRESETS.get(speed, {})
         self._log(
             f"Mengexport {len(segments)} segmen ({format_time(total_duration(self.duration, segments))}) "
-            f"ke {output_path} ..."
+            f"ke {output_path} ... [{speed_cfg.get('label', speed)}]"
         )
 
+    def _update_speed_eta_label(self):
+        """Tampilkan 'Kecepatan 1,2x • Perkiraan selesai ~12 menit lagi'.
+
+        ETA dari persen + waktu berjalan: sisa = elapsed/pct*(100-pct).
+        Kalau belum ada persen/speed, label dikosongkan.
+        """
+        if not self._export_start or self._last_pct <= 0:
+            if self._last_speed:
+                self.speed_label.setText(
+                    f"Kecepatan {self._last_speed.replace('.', ',')}"
+                )
+            return
+        elapsed = time.monotonic() - self._export_start
+        remaining = elapsed / self._last_pct * (100 - self._last_pct)
+        if remaining >= 60:
+            eta = f"~{int(remaining // 60)} menit lagi"
+        else:
+            eta = f"~{int(remaining)} detik lagi"
+        speed_txt = (
+            f"Kecepatan {self._last_speed.replace('.', ',')} • "
+            if self._last_speed else ""
+        )
+        self.speed_label.setText(f"{speed_txt}Perkiraan selesai {eta}")
+
+    def _on_export_speed(self, value):
+        self._last_speed = value
+        self._update_speed_eta_label()
+
     def _on_export_progress(self, pct):
+        self._last_pct = pct
         self.big_progress.setValue(pct)
         self.percent_label.setText(f"{pct}%")
+        self._update_speed_eta_label()
 
     def _on_export_done(self, result):
         self._spin_timer.stop()
         self.spinner_label.setText("")
         self.big_progress.setValue(100)
         self.percent_label.setText("100%")
+        self.speed_label.setText("")
         self.status_big.setText("Selesai! Video berhasil dibuat.")
         self.current_file_label.setText(f"Disimpan di: {self.output_edit.text()}")
         self.btn_open_folder.setEnabled(True)
@@ -955,6 +1047,7 @@ class MainWindow(QMainWindow):
     def _on_export_failed(self, msg):
         self._spin_timer.stop()
         self.spinner_label.setText("")
+        self.speed_label.setText("")
         self.status_big.setText("Export gagal")
         self.current_file_label.setText(msg)
         self.btn_start_export.setEnabled(True)
