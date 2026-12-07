@@ -61,6 +61,7 @@ from .ffmpeg_utils import (
     get_video_info,
     no_window_kwargs,
 )
+from .progress import run_ffmpeg_with_progress
 
 STYLE = """
 QWidget { font-family: "Segoe UI", sans-serif; font-size: 10pt; color: #e6e9ef; }
@@ -256,16 +257,25 @@ class ExportWorker(QThread):
     """Export video di thread sendiri supaya UI tidak beku.
 
     Menjalankan satu perintah ffmpeg (dari cropper.build_export_command)
-    dengan -progress pipe:1, lalu membaca out_time_ms untuk persen dan
-    speed= untuk kecepatan encode (misal "1.23x"). Speed di-throttle:
-    hanya di-emit kalau nilainya berubah >= 0,1x atau sudah 5 detik
-    sejak emit terakhir, supaya log/GUI tidak kebanjiran sinyal.
+    dengan -progress pipe:1. Progress dibaca lewat
+    progress.run_ffmpeg_with_progress (v0.1.3): readline() line-by-line
+    + drain stderr di thread terpisah, dan persen dihitung dari
+    out_time_us (mikrodetik) — BUKAN dari out_time_ms yang di ffmpeg
+    8/9 ternyata juga berisi mikrodetik (rumus lama salah 1000x dan
+    persen langsung melonjak ke 99). Speed di-throttle: hanya di-emit
+    kalau nilainya berubah >= 0,1x atau sudah 5 detik sejak emit
+    terakhir, supaya log/GUI tidak kebanjiran sinyal.
+
+    v0.1.3: worker menyimpan proc di self.proc dan punya stop() —
+    kalau app ditutup saat export berjalan, ffmpeg harus dimatikan,
+    kalau tidak dia jadi proses yatim yang terus makan CPU 100%.
     """
 
     progress = Signal(int)
     speed_updated = Signal(str)
     finished_ok = Signal(str)
     failed = Signal(str)
+    cancelled = Signal()
 
     def __init__(self, input_path, segments, duration, preset, output_path,
                  has_audio=True, speed="cepat"):
@@ -278,6 +288,30 @@ class ExportWorker(QThread):
         self.has_audio = has_audio
         self.speed = speed
         self.total = total_duration(duration, segments)
+        self.proc = None
+        self._stopped = False
+
+    def stop(self):
+        """Hentikan export: terminate proses ffmpeg, kill kalau bandel.
+
+        Aman dipanggil dari thread GUI (misal MainWindow.closeEvent
+        atau tombol Batalkan). Setelah ini run() akan melihat
+        self._stopped dan meng-emit cancelled, bukan failed.
+        """
+        self._stopped = True
+        proc = self.proc
+        if proc is not None and proc.poll() is None:
+            try:
+                proc.terminate()
+            except Exception:
+                pass
+            try:
+                proc.wait(timeout=3)
+            except Exception:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
 
     def run(self):
         try:
@@ -292,42 +326,39 @@ class ExportWorker(QThread):
             # Sisipkan -progress sebelum file output (elemen terakhir).
             cmd = cmd[:-1] + ["-progress", "pipe:1", "-nostats", cmd[-1]]
             self.output_path.parent.mkdir(parents=True, exist_ok=True)
-            proc = subprocess.Popen(
-                cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                text=True, **no_window_kwargs(),
+            last_speed = [0.0]
+            last_emit = [0.0]
+
+            def _on_pct(pct, _done):
+                self.progress.emit(pct)
+
+            def _on_speed(value):
+                now = time.monotonic()
+                if abs(value - last_speed[0]) >= 0.1 or now - last_emit[0] >= 5.0:
+                    last_speed[0] = value
+                    last_emit[0] = now
+                    self.speed_updated.emit(f"{value:.2f}x")
+
+            returncode, stderr_tail = run_ffmpeg_with_progress(
+                cmd, self.total, _on_pct, _on_speed,
+                no_window_kwargs(), on_proc=lambda p: setattr(self, "proc", p),
             )
-            assert proc.stdout is not None
-            last_speed = 0.0
-            last_emit = 0.0
-            for line in proc.stdout:
-                line = line.strip()
-                if line.startswith("out_time_ms="):
-                    try:
-                        done_ms = int(line.split("=", 1)[1])
-                    except ValueError:
-                        continue
-                    if self.total > 0:
-                        pct = min(99, int(done_ms / 1000.0 / self.total * 100))
-                        self.progress.emit(pct)
-                elif line.startswith("speed="):
-                    # Format ffmpeg: "speed=1.23x" (atau "speed=N/A").
-                    raw = line.split("=", 1)[1].strip().rstrip("x")
-                    try:
-                        value = float(raw)
-                    except ValueError:
-                        continue
-                    now = time.monotonic()
-                    if abs(value - last_speed) >= 0.1 or now - last_emit >= 5.0:
-                        last_speed = value
-                        last_emit = now
-                        self.speed_updated.emit(f"{value:.2f}x")
-            _, stderr = proc.communicate()
-            if proc.returncode != 0:
-                raise RuntimeError(f"ffmpeg gagal (kode {proc.returncode}): {(stderr or '')[-500:]}")
+            self.proc = None
+            if self._stopped:
+                self.cancelled.emit()
+                return
+            if returncode != 0:
+                raise RuntimeError(
+                    f"ffmpeg gagal (kode {returncode}): {stderr_tail[-500:]}"
+                )
             self.progress.emit(100)
             self.finished_ok.emit(str(self.output_path))
         except Exception as exc:  # noqa: BLE001
-            self.failed.emit(str(exc))
+            self.proc = None
+            if self._stopped:
+                self.cancelled.emit()
+            else:
+                self.failed.emit(str(exc))
 
 
 class MainWindow(QMainWindow):
@@ -807,6 +838,12 @@ class MainWindow(QMainWindow):
         self.btn_start_export.setMinimumHeight(44)
         self.btn_start_export.clicked.connect(self.export_video)
         left_layout.addWidget(self.btn_start_export)
+        # v0.1.3: tombol batalkan export — hanya aktif saat export jalan.
+        self.btn_cancel_export = QPushButton("Batalkan Export")
+        self.btn_cancel_export.setMinimumHeight(40)
+        self.btn_cancel_export.setEnabled(False)
+        self.btn_cancel_export.clicked.connect(self._cancel_export)
+        left_layout.addWidget(self.btn_cancel_export)
         row = QHBoxLayout()
         self.btn_open_folder = QPushButton("Buka Folder Hasil")
         self.btn_open_folder.setEnabled(False)
@@ -844,6 +881,7 @@ class MainWindow(QMainWindow):
         self._spin_frame = 0
         self.spinner_label.setText("")
         self.speed_label.setText("")
+        self.btn_cancel_export.setEnabled(False)
 
     def _refresh_page4_summary(self):
         # Kalau export sedang jalan, jangan reset tampilannya — persen
@@ -911,6 +949,52 @@ class MainWindow(QMainWindow):
             return
         if self.current_page < 3:
             self._go_to_page(self.current_page + 1)
+
+    def closeEvent(self, event):
+        """Tutup aplikasi dengan bersih (v0.1.3).
+
+        Tanpa ini, menutup app saat export berjalan meninggalkan
+        ffmpeg.exe sebagai proses yatim yang terus meng-encode di
+        belakang (CPU 100%) dan cleanup folder temp PyInstaller
+        gagal ("failed to connect tmp directory"). Jadi: stop
+        spinner, matikan worker + ffmpeg-nya, tunggu sebentar,
+        baru terima close. Tanpa dialog konfirmasi.
+        """
+        try:
+            self._spin_timer.stop()
+        except Exception:
+            pass
+        worker = getattr(self, "worker", None)
+        if worker is not None and worker.isRunning():
+            worker.stop()
+            worker.wait(5000)
+        event.accept()
+
+    def _cancel_export(self):
+        """Batalkan export yang sedang berjalan (v0.1.3).
+
+        Memanggil worker.stop(): ffmpeg di-terminate, lalu worker
+        meng-emit cancelled dan _on_export_cancelled yang merapikan
+        tampilan. Tanpa dialog.
+        """
+        worker = getattr(self, "worker", None)
+        if worker is None or not worker.isRunning():
+            return
+        self.btn_cancel_export.setEnabled(False)
+        self.status_big.setText("Membatalkan...")
+        worker.stop()
+
+    def _on_export_cancelled(self):
+        self._spin_timer.stop()
+        self.spinner_label.setText("")
+        self.spinner_icon.setText("")
+        self.spinner_icon.setVisible(False)
+        self.speed_label.setText("")
+        self.status_big.setText("Export dibatalkan")
+        self.current_file_label.setText("Export dibatalkan oleh pengguna.")
+        self.btn_start_export.setEnabled(True)
+        self.btn_cancel_export.setEnabled(False)
+        self._log("Export dibatalkan oleh pengguna.")
 
     def _reset_wizard(self):
         self.input_path = None
@@ -1047,6 +1131,7 @@ class MainWindow(QMainWindow):
         self._last_pct = 0
         self.btn_start_export.setEnabled(False)
         self.btn_open_folder.setEnabled(False)
+        self.btn_cancel_export.setEnabled(True)
         self.worker = ExportWorker(
             self.input_path, segments, self.duration, preset, output_path,
             has_audio=bool(self.video_info.get("has_audio", True)),
@@ -1056,6 +1141,7 @@ class MainWindow(QMainWindow):
         self.worker.speed_updated.connect(self._on_export_speed)
         self.worker.finished_ok.connect(self._on_export_done)
         self.worker.failed.connect(self._on_export_failed)
+        self.worker.cancelled.connect(self._on_export_cancelled)
         self.worker.start()
         speed_cfg = SPEED_PRESETS.get(speed, {})
         self._log(
@@ -1114,6 +1200,7 @@ class MainWindow(QMainWindow):
         self.current_file_label.setText(f"Disimpan di: {self.output_edit.text()}")
         self.btn_open_folder.setEnabled(True)
         self.btn_start_export.setEnabled(True)
+        self.btn_cancel_export.setEnabled(False)
         self._log(f"Selesai! File berhasil dibuat: {result}")
         if self._show_dialog(
             "success", "Selesai",
@@ -1136,6 +1223,7 @@ class MainWindow(QMainWindow):
         self.status_big.setText("Export gagal")
         self.current_file_label.setText(msg)
         self.btn_start_export.setEnabled(True)
+        self.btn_cancel_export.setEnabled(False)
         self._log(f"Gagal: {msg}")
         self._show_dialog("error", "Export gagal", msg)
 
