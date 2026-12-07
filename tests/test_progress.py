@@ -24,6 +24,8 @@ import pytest
 from app.cropper import build_export_command, crop_regions, segments_from_regions
 from app.ffmpeg_utils import find_ffmpeg, get_video_info
 from app.progress import (
+    extract_error_lines,
+    format_ffmpeg_error,
     parse_out_time_seconds,
     parse_speed_value,
     pct_from_seconds,
@@ -187,6 +189,63 @@ def test_stop_memastikan_ffmpeg_mati(tmp_path):
     assert not thread.is_alive(), "run_ffmpeg_with_progress menggantung setelah proc mati"
     assert time.monotonic() - t0 < 30, "stop terlalu lama"
     print(f"\nStop test: ffmpeg mati setelah terminate, rc={hasil.get('rc')}")
+
+
+# Cuplikan stderr asli dari dialog "Export gagal" user (v0.1.3,
+# export Sungai, preset Cepat): ffmpeg jalan normal 2 mnt 16 dtk
+# lalu gagal generik. Dialog lama hanya menampilkan 500 karakter
+# terakhir (ringkasan x265 + "Conversion failed!") sehingga penyebab
+# asli tidak kelihatan. v0.1.5 harus menampilkan baris error-nya.
+_STDERR_GAGAL_SUNGAI = """frame= 2146 fps= 15 time=00:01:12.23 bitrate=5047.1kbits/s speed=0.529x elapsed=0:02:16.47
+x265 [info]: frame I: 9, Avg QP:23.67 kb/s: 37619.65
+x265 [info]: frame P: 421, Avg QP:25.22 kb/s: 14174.41
+x265 [info]: frame B: 1716, Avg QP:31.92 kb/s: 2524.42
+x265 [info]: Weighted P-Frames: Y:10.5% UV:8.1%
+encoded 2146 frames in 136.35s (15.74 fps), 4957.09 kb/s, Avg QP:30.57
+[aac @ 0x1234] Qavg: 13.818
+Conversion failed!
+"""
+
+
+def test_extract_error_lines_lewati_ringkasan():
+    """Ringkasan x265 [info] + stats + 'Conversion failed!' generik
+    BUKAN penyebab — kalau stderr hanya berisi itu, hasilnya kosong
+    (pemanggil memakai fallback tail) dan JANGAN menampilkan ringkasan
+    seolah-olah itu penyebabnya."""
+    assert extract_error_lines(_STDERR_GAGAL_SUNGAI) == []
+
+
+def test_extract_error_lines_tampilkan_baris_error_asli():
+    stderr = (
+        "[hevc_qsv @ 0x1] Error creating a MFX session: -9.\n"
+        + _STDERR_GAGAL_SUNGAI
+        + "[out#0/mp4 @ 0x2] Error writing trailer: No space left on device\n"
+    )
+    lines = extract_error_lines(stderr)
+    assert any("MFX session" in line for line in lines)
+    assert any("No space left on device" in line for line in lines)
+    # Ringkasan tidak ikut tampil sebagai "penyebab".
+    assert not any("frame I:" in line for line in lines)
+    assert not any("Conversion failed" in line for line in lines)
+    assert len(lines) <= 8
+
+
+def test_format_ffmpeg_error_dengan_baris_error():
+    stderr = "Error opening output: Permission denied\n" + _STDERR_GAGAL_SUNGAI
+    msg = format_ffmpeg_error(1, stderr)
+    assert msg.startswith("ffmpeg gagal (kode 1):")
+    assert "Permission denied" in msg
+    # Ringkasan tidak perlu tampil kalau sudah ada baris error.
+    assert "frame I:" not in msg
+
+
+def test_format_ffmpeg_error_tanpa_baris_error_pakai_tail():
+    """Kasus Sungai: tidak ada baris error spesifik di stderr yang
+    tersisa — pesan memakai tail (perilaku lama) supaya dialog tidak
+    kosong, dan kode 4294967284 (-12) tetap kelihatan."""
+    msg = format_ffmpeg_error(4294967284, _STDERR_GAGAL_SUNGAI)
+    assert "4294967284" in msg
+    assert "Conversion failed!" in msg or "4957.09" in msg
 
 
 def test_source_close_event_dan_stop():
