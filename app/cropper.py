@@ -57,6 +57,26 @@ SPEED_PRESETS: dict[str, dict] = {
         "preset": "veryfast",
         "crf": 23,
     },
+    # v0.1.5 — Hardware Intel QuickSync (QSV). Encode dikerjakan GPU
+    # Intel, bukan CPU: di laptop i3 gen 11 (Iris Xe/UHD) QSV HEVC
+    # didukung, jadi preset ini seharusnya jauh lebih cepat dari
+    # libx265 CPU (yang di export Sungai hanya 0,5-0,64x realtime).
+    # PERHATIAN: encoder QSV TIDAK pakai -crf seperti libx265/libx264,
+    # tapi -global_quality (1-51, makin kecil makin bagus; 24 setara
+    # kira-kira CRF 24). QSV juga tidak butuh -pix_fmt yuv420p — ffmpeg
+    # otomatis mengonversi ke format hardware (nv12) saat encode.
+    # "hw": True menandai preset ini supaya build_export_command
+    # memakai aturan QSV (global_quality, tanpa -crf/-pix_fmt).
+    # Codec di sini adalah pilihan UTAMA (hevc_qsv); kalau GPU-nya
+    # Intel HD lama yang belum bisa HEVC, GUI menggantinya ke h264_qsv
+    # lewat argumen codec= di build_export_command.
+    "hardware": {
+        "label": "Hardware Intel QuickSync — H.265, paling cepat",
+        "codec": "hevc_qsv",
+        "preset": "veryfast",
+        "global_quality": 24,
+        "hw": True,
+    },
 }
 
 # Nama tiap posisi crop, dibaca dari kiri ke kanan, atas ke bawah.
@@ -219,13 +239,23 @@ def build_export_command(
     has_audio: bool = True,
     crf: int | None = None,
     speed: str = "cepat",
+    codec: str | None = None,
 ) -> list[str]:
     """Perintah ffmpeg lengkap (list, siap untuk subprocess).
 
-    Satu perintah, satu kali encode: codec/preset/CRF diambil dari
-    SPEED_PRESETS[speed] (default "cepat": libx265 veryfast CRF 24),
-    audio AAC 128k, 30fps, +faststart supaya bisa langsung diputar.
-    Argumen crf eksplisit (kalau diisi) menimpa CRF dari preset.
+    Satu perintah, satu kali encode: codec/preset/kualitas diambil
+    dari SPEED_PRESETS[speed] (default "cepat": libx265 veryfast
+    CRF 24), audio AAC 128k, 30fps, +faststart supaya bisa langsung
+    diputar. Argumen crf eksplisit (kalau diisi) menimpa CRF preset.
+    Argumen codec eksplisit menimpa codec preset — dipakai preset
+    "hardware" untuk fallback hevc_qsv -> h264_qsv di GPU lama
+    (kualitas tetap -global_quality dari preset, bukan -crf).
+
+    Aturan kualitas per jenis preset:
+    - CPU (libx265/libx264): -crf <nilai>.
+    - Hardware QSV (hevc_qsv/h264_qsv): -global_quality <nilai>,
+      TANPA -crf dan TANPA -pix_fmt (ffmpeg mengonversi otomatis
+      ke format hardware nv12).
     """
     if speed not in SPEED_PRESETS:
         raise ValueError(
@@ -233,9 +263,9 @@ def build_export_command(
             f"(pilih {', '.join(SPEED_PRESETS)})"
         )
     speed_cfg = SPEED_PRESETS[speed]
-    codec = speed_cfg["codec"]
+    codec = speed_cfg["codec"] if codec is None else codec
     ffmpeg_preset = speed_cfg["preset"]
-    crf_val = speed_cfg["crf"] if crf is None else crf
+    is_hw = bool(speed_cfg.get("hw"))
     filter_complex = build_filter_complex(segments, duration, preset, has_audio)
     cmd: list[str] = [
         ffmpeg, "-y",
@@ -245,10 +275,14 @@ def build_export_command(
     ]
     if has_audio:
         cmd += ["-map", "[a]"]
-    cmd += [
-        "-c:v", codec, "-crf", str(crf_val), "-preset", ffmpeg_preset,
-        "-pix_fmt", "yuv420p",
-    ]
+    cmd += ["-c:v", codec, "-preset", ffmpeg_preset]
+    if is_hw:
+        # QSV: kualitas lewat -global_quality, bukan -crf.
+        quality = speed_cfg.get("global_quality", 24)
+        cmd += ["-global_quality", str(quality)]
+    else:
+        crf_val = speed_cfg["crf"] if crf is None else crf
+        cmd += ["-crf", str(crf_val), "-pix_fmt", "yuv420p"]
     if has_audio:
         cmd += ["-c:a", "aac", "-b:a", "128k"]
     cmd += ["-movflags", "+faststart", str(output_path)]
