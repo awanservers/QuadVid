@@ -1,4 +1,4 @@
-# QuadVid v0.1.4
+# QuadVid v0.1.5
 
 Aplikasi Windows ringan untuk **crop spasial 1 video master jadi video panjang**,
 pakai ffmpeg. Bukan gabung banyak video, bukan potong waktu.
@@ -29,6 +29,20 @@ concat), supaya kualitas tidak turun dan file tetap kecil.
     2-3x lebih cepat dari Seimbang, file cuma sedikit lebih besar.
   - **Paling Cepat** — H.264 (libx264) preset veryfast, CRF 23.
     Paling cepat, tapi file lebih besar dari H.265.
+  - **Hardware Intel QuickSync** — H.265 (hevc_qsv) preset veryfast,
+    kualitas Q24. Encode dikerjakan GPU Intel, bukan CPU — di laptop
+    i3 gen 11 (Iris Xe/UHD) ini seharusnya jauh lebih cepat dari
+    libx265 CPU (yang di export Sungai hanya 0,5-0,64x realtime,
+    ETA ~38 menit; perkiraan kasar QSV 2-5x lebih cepat, jadi
+    ~10-15 menit — perkiraan, bukan hasil ukur). QSV pakai
+    `-global_quality`, bukan `-crf`. Kalau GPU-nya Intel HD lama
+    yang belum bisa HEVC, otomatis fallback ke H.264 QSV
+    (h264_qsv). Aplikasi mendeteksi encoder yang tersedia dari
+    `ffmpeg -encoders` saat startup dan menampilkannya di halaman 3;
+    kalau QuickSync tidak ditemukan, export dibatalkan dengan dialog
+    yang jelas ("coba update driver Intel Graphics, atau pakai
+    preset Paling Cepat"). Default kecepatan tetap **Cepat (CPU)** —
+    preset hardware hanya dipilih user secara sadar.
   Selama export, halaman Proses menampilkan kecepatan (misal 1,2x)
   dan perkiraan waktu selesai (ETA).
 - Saran otomatis dari resolusi sumber (ffprobe):
@@ -66,11 +80,29 @@ python -m pytest tests/ -v -m ffmpeg          # end-to-end (butuh ffmpeg)
 
 ## Build Windows (GitHub Actions)
 
-Push tag `v0.1.4` → workflow build exe `QuadVid-v0.1.4.exe`
+Push tag `v0.1.5` → workflow build exe `QuadVid-v0.1.5.exe`
 (PyInstaller --onefile --windowed, ffmpeg dibundel).
 
 ## Changelog singkat
 
+- **v0.1.5** — Preset hardware **Intel QuickSync** (hevc_qsv utama,
+  fallback h264_qsv untuk Intel HD lama, pakai `-global_quality`
+  bukan `-crf`) + deteksi encoder dari `ffmpeg -encoders` saat
+  startup (status tampil di halaman 3 dan Log) + dialog jelas kalau
+  QuickSync tidak ditemukan. Juga perbaikan pelaporan error export:
+  dialog gagal sekarang menampilkan baris error asli dari stderr
+  (bukan cuma ringkasan x265 + "Conversion failed!"), stderr ffmpeg
+  lengkap disimpan ke file `<nama_output>.ffmpeg.log` di samping
+  hasil export, dan ruang disk drive output dicek SEBELUM export
+  dimulai (perkiraan ukuran dari durasi total). Latar belakang:
+  export Sungai di v0.1.3 gagal setelah 2 mnt 16 dtk dengan kode
+  4294967284 (-12) tanpa penyebab yang kelihatan — user sudah
+  memastikan bukan karena menekan Batalkan/tutup app dan bukan
+  karena disk penuh (sisa D: 30 GB), jadi penyebab pastinya masih
+  belum diketahui; perbaikan ini supaya kegagalan berikutnya bisa
+  didiagnosis dari log lengkapnya. Jalur Batalkan sudah diaudit:
+  menekan Batalkan memicu `cancelled`, bukan `failed` (cek
+  `_stopped` sebelum raise) — jadi dialog gagal itu kegagalan asli.
 - **v0.1.4** — Konfirmasi sebelum menutup aplikasi: kalau tombol close
   (X) tidak sengaja kepencet, muncul dialog dulu. Saat export sedang
   berjalan: "Export sedang berjalan — menutup akan membatalkan export"
