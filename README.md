@@ -1,4 +1,4 @@
-# QuadVid v0.1.5
+# QuadVid v0.1.6
 
 Aplikasi Windows ringan untuk **crop spasial 1 video master jadi video panjang**,
 pakai ffmpeg. Bukan gabung banyak video, bukan potong waktu.
@@ -80,11 +80,17 @@ python -m pytest tests/ -v -m ffmpeg          # end-to-end (butuh ffmpeg)
 
 ## Build Windows (GitHub Actions)
 
-Push tag `v0.1.5` → workflow build exe `QuadVid-v0.1.5.exe`
+Push tag `v0.1.6` → workflow build exe `QuadVid-v0.1.6.exe`
 (PyInstaller --onefile --windowed, ffmpeg dibundel).
 
 ## Changelog singkat
 
+- **v0.1.6** — Perbaikan build v0.1.5 yang gagal di CI Windows
+  (langkah "Run tests"): tes cek ruang disk memakai path `"/tmp"`
+  yang tidak ada di Windows runner (C:\tmp tidak ada), sehingga
+  `disk_usage` gagal dan tesnya gagal. Sekarang tes memakai
+  `tmp_path` (folder beneran di semua OS). Isi v0.1.5 (preset
+  hardware QuickSync + pelaporan error) tidak berubah.
 - **v0.1.5** — Preset hardware **Intel QuickSync** (hevc_qsv utama,
   fallback h264_qsv untuk Intel HD lama, pakai `-global_quality`
   bukan `-crf`) + deteksi encoder dari `ffmpeg -encoders` saat
